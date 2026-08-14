@@ -1,0 +1,83 @@
+name: Backend CI/CD
+on:
+  push:
+    branches: [main]
+
+env:
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.ecr-image.outputs.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Build, tag and push image
+        id: ecr-image
+        run: |
+          REPO=${{ secrets.ECR_REPOSITORY }}
+          AWS_ACCOUNT=${{ secrets.AWS_ACCOUNT_ID }}
+          REGION=${{ secrets.AWS_REGION }}
+          IMAGE=${AWS_ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com/${REPO}:${{ env.IMAGE_TAG }}
+
+          # ensure repository exists
+          aws ecr describe-repositories --repository-names "$REPO" || aws ecr create-repository --repository-name "$REPO" || true
+
+          docker build -t "$IMAGE" -f backend/Dockerfile backend
+          docker push "$IMAGE"
+          echo "image=$IMAGE" >> $GITHUB_OUTPUT
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to EC2 via SSH
+        uses: appleboy/ssh-action@v0.1.10
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+            IMAGE=${{ needs.build-and-push.outputs.image }}
+            # Rename current container if exists
+            if docker ps -a --format '{{.Names}}' | grep -w backend; then
+              docker rename backend backend_prev || true
+            fi
+            docker pull $IMAGE
+            docker run -d --name backend --env-file /etc/backend.env -p 3001:3001 --restart unless-stopped $IMAGE || true
+
+      - name: Post-deploy health check
+        run: |
+          sleep 5
+          curl -f http://${{ secrets.EC2_HOST }}:3001/api/health
+
+      - name: Rollback on failure
+        if: failure()
+        uses: appleboy/ssh-action@v0.1.10
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+            echo 'Health check failed — rolling back'
+            docker rm -f backend || true
+            if docker ps -a --format '{{.Names}}' | grep -w backend_prev; then
+              docker rename backend_prev backend || true
+              docker start backend || true
+            fi
